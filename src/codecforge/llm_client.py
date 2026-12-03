@@ -24,9 +24,15 @@ def _read_bounded(stream: Any, limit: int, label: str) -> bytes:
 
 
 def _check_endpoint(url: str, label: str) -> str:
-    if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
-        raise CodecForgeError(f"{label} must be an http:// or https:// URL")
-    return url
+    # API keys must never travel over plaintext to a non-local endpoint
+    # (audit B-L6); http is allowed only for loopback (local Ollama).
+    from urllib.parse import urlparse
+    if not isinstance(url, str):
+        raise CodecForgeError(f"{label} must be an https:// URL")
+    u = urlparse(url)
+    if u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")):
+        return url
+    raise CodecForgeError(f"{label} must be https:// (http only for loopback)")
 
 
 def _check_timeout(timeout: float) -> float:
