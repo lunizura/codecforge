@@ -29,12 +29,11 @@ _KSY_SCALAR_MAP: dict[str, str] = {
 
 
 def _ksy_encoding(enc: str) -> str:
-    low = enc.lower()
-    if low in ("utf-8", "utf8"):
-        return "UTF-8"
-    if low == "ascii":
-        return "ASCII"
-    return enc
+    # validate_spec normalises encodings to utf-8/ascii/latin-1; Kaitai
+    # expects Java-style charset names.
+    return {"utf-8": "UTF-8", "ascii": "ASCII", "latin-1": "ISO-8859-1"}.get(
+        enc, "UTF-8"
+    )
 
 
 def _build_seq_and_types(

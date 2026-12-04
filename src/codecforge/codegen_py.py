@@ -41,6 +41,27 @@ _SIGNED_BOUNDS: dict[str, tuple[int, int]] = {{
 }}
 
 
+_MAX_DEPTH = 32
+_MAX_ITEMS = 4000000
+
+
+def _min_size(fields: list[dict[str, Any]], depth: int = 0) -> int:
+    if depth > _MAX_DEPTH:
+        return 1
+    total = 0
+    for f in fields:
+        kind = f["kind"]
+        if kind == "magic":
+            total += len(bytes.fromhex(f["magic_hex"])) or 1
+        elif kind == "scalar":
+            total += _SCALAR_FMT[f["scalar_type"]][1]
+        elif kind in ("fixed_bytes", "fixed_str"):
+            total += int(f["size"])
+        elif kind == "cstr":
+            total += 1
+    return total
+
+
 def _resolve_span(fields: list[dict[str, Any]], expr: str) -> list[str]:
     names = [f["name"] for f in fields]
     idx_map = {{name: i for i, name in enumerate(names)}}
@@ -51,8 +72,10 @@ def _resolve_span(fields: list[dict[str, Any]], expr: str) -> list[str]:
 
 
 def _decode_fields(
-    fields: list[dict[str, Any]], data: bytes, pos: int
+    fields: list[dict[str, Any]], data: bytes, pos: int, depth: int = 0
 ) -> tuple[dict[str, Any], int]:
+    if depth > _MAX_DEPTH:
+        raise ValueError("Field nesting exceeds the maximum depth")
     out: dict[str, Any] = {{}}
     spans: dict[str, tuple[int, int]] = {{}}
 
@@ -114,9 +137,12 @@ def _decode_fields(
             pos += n
         elif kind == "array":
             cnt = int(out[f["count_field"]])
+            min_item = max(1, _min_size(f["item_fields"]))
+            if cnt < 0 or cnt > _MAX_ITEMS or cnt > (len(data) - pos) // min_item:
+                raise ValueError(f"Truncated array '{{name}}' at 0x{{pos:x}}")
             items: list[dict[str, Any]] = []
             for _ in range(cnt):
-                item, pos = _decode_fields(f["item_fields"], data, pos)
+                item, pos = _decode_fields(f["item_fields"], data, pos, depth + 1)
                 items.append(item)
             out[name] = items
         elif kind == "bytes_rest":
@@ -173,7 +199,11 @@ def _require_field(obj: dict[str, Any], name: str) -> Any:
     return obj[name]
 
 
-def _encode_fields(fields: list[dict[str, Any]], obj: dict[str, Any]) -> bytes:
+def _encode_fields(
+    fields: list[dict[str, Any]], obj: dict[str, Any], depth: int = 0
+) -> bytes:
+    if depth > _MAX_DEPTH:
+        raise ValueError("Field nesting exceeds the maximum depth")
     if not isinstance(obj, dict):
         raise ValueError("Object to encode must be a dictionary")
     chunks: dict[str, bytes] = {{}}
@@ -233,7 +263,9 @@ def _encode_fields(fields: list[dict[str, Any]], obj: dict[str, Any]) -> bytes:
             items_val = _require_field(obj, name)
             if not isinstance(items_val, list):
                 raise ValueError(f"array '{{name}}' must be a list")
-            chunks[name] = b"".join(_encode_fields(f["item_fields"], item) for item in items_val)
+            chunks[name] = b"".join(
+                _encode_fields(f["item_fields"], item, depth + 1) for item in items_val
+            )
         else:
             raise ValueError(f"Unsupported field kind: {{kind}}")
 

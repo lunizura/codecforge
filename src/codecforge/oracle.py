@@ -39,6 +39,13 @@ class OracleResult:
         }
 
 
+def _short_repr(value: Any, limit: int = 120) -> str:
+    text = repr(value)
+    if len(text) > limit:
+        return text[:limit] + f"...<{len(text)} chars total>"
+    return text
+
+
 def _default_item_for_fields(fields: list[FieldSpec]) -> dict[str, Any]:
     item: dict[str, Any] = {}
     for f in fields:
@@ -173,7 +180,8 @@ def _compare_non_derived(
         if f.kind == "scalar" and f.scalar_type in ("f32le", "f32be", "f64le", "f64be"):
             if not math.isclose(float(exp_val), float(act_val), rel_tol=1e-5, abs_tol=1e-5):
                 failures.append(
-                    f"Gate 3: float field '{full_name}' mismatch ({act_val!r} != {exp_val!r})"
+                    f"Gate 3: float field '{full_name}' mismatch "
+                    f"({_short_repr(act_val)} != {_short_repr(exp_val)})"
                 )
         elif f.kind == "array":
             if not isinstance(act_val, list) or len(act_val) != len(exp_val):
@@ -195,7 +203,7 @@ def _compare_non_derived(
             if act_val != exp_val:
                 failures.append(
                     f"Gate 3: field '{full_name}' reverted or mismatched "
-                    f"({act_val!r} != {exp_val!r})"
+                    f"({_short_repr(act_val)} != {_short_repr(exp_val)})"
                 )
 
 
@@ -204,6 +212,15 @@ def verify_codec(
     samples: list[bytes],
     max_opaque_ratio: float = 0.50,
 ) -> OracleResult:
+    if (
+        isinstance(max_opaque_ratio, bool)
+        or not isinstance(max_opaque_ratio, (int, float))
+        or not math.isfinite(max_opaque_ratio)
+        or not 0.0 <= max_opaque_ratio <= 1.0
+    ):
+        raise CodecForgeError(
+            "max_opaque_ratio must be a finite number between 0 and 1"
+        )
     try:
         validate_spec(spec)
     except SchemaValidationError as exc:

@@ -23,6 +23,10 @@ _PALETTE = [
 ]
 
 
+MAX_REPORT_SAMPLES = 16
+MAX_REPORT_BYTES_PER_SAMPLE = 16 * 1024
+
+
 def _format_val(val: Any) -> str:
     if isinstance(val, bytes):
         if len(val) > 24:
@@ -30,7 +34,12 @@ def _format_val(val: Any) -> str:
         return val.hex()
     if isinstance(val, list):
         return f"[{len(val)} items]"
-    return repr(val)
+    text = repr(val)
+    # This string is embedded in every byte pill's title attribute, so an
+    # unbounded value would multiply the report size by the span length.
+    if len(text) > 80:
+        return text[:80] + f"...<{len(text)} chars total>"
+    return text
 
 
 def _render_entropy_svg(data: bytes) -> str:
@@ -89,7 +98,7 @@ def generate_html_report(
     }
 
     legend_items: list[str] = []
-    for f in spec.fields:
+    for f in spec.fields[:256]:
         col = color_by_field[f.name]
         desc = f.kind
         if f.scalar_type:
@@ -103,12 +112,21 @@ def generate_html_report(
         )
 
     sample_sections: list[str] = []
-    for s_idx, raw in enumerate(samples):
+    for s_idx, raw_full in enumerate(samples[:MAX_REPORT_SAMPLES]):
+        # Per-byte markup is ~180 bytes of HTML per input byte; cap the
+        # rendered prefix so a multi-MB sample cannot produce a GB report.
+        raw = raw_full[:MAX_REPORT_BYTES_PER_SAMPLE]
+        truncated_note = (
+            f'<p class="muted">Hex dump truncated to the first '
+            f"{MAX_REPORT_BYTES_PER_SAMPLE} of {len(raw_full)} bytes.</p>"
+            if len(raw_full) > MAX_REPORT_BYTES_PER_SAMPLE
+            else ""
+        )
         decoded: dict[str, Any] = {}
         spans: list[tuple[str, int, int]] = []
         decode_err = ""
         try:
-            decoded, spans = decode_bytes(spec, raw)
+            decoded, spans = decode_bytes(spec, raw_full)
         except CodecDecodeError as exc:
             decode_err = str(exc)
 
@@ -172,8 +190,8 @@ def generate_html_report(
         )
         sample_sections.append(
             f'<section class="card">'
-            f"<h2>Sample #{s_idx} ({len(raw)} bytes)</h2>"
-            f"{err_banner}"
+            f"<h2>Sample #{s_idx} ({len(raw_full)} bytes)</h2>"
+            f"{err_banner}{truncated_note}"
             f'<div class="hex-dump">{"".join(hex_rows)}</div>'
             f'<table class="field-table"><thead><tr>'
             f"<th>Field</th><th>Kind</th><th>Span</th><th>Decoded Value</th>"
@@ -184,7 +202,7 @@ def generate_html_report(
     svg_sparkline = _render_entropy_svg(samples[0]) if samples else ""
     failures_html = ""
     if oracle.failures:
-        items = "".join(f"<li>{html.escape(f)}</li>" for f in oracle.failures)
+        items = "".join(f"<li>{html.escape(f)}</li>" for f in oracle.failures[:50])
         failures_html = f'<section class="card error-box"><h3>Oracle Diagnostics</h3><ul>{items}</ul></section>'
 
     return f"""<!DOCTYPE html>
@@ -192,6 +210,7 @@ def generate_html_report(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
 <title>CodecForge Report - {html.escape(spec.name)}</title>
 <style>
   :root {{

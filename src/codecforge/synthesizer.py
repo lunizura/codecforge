@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import struct
@@ -35,25 +36,54 @@ def _is_printable_utf8(raw: bytes) -> bool:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         return False
-    return all(ch.isprintable() or ch in "\t\r\n" for ch in text)
+    stripped = text.translate({0x09: None, 0x0A: None, 0x0D: None})
+    return not stripped or stripped.isprintable()
 
 
-def _is_canonical_nul_padded_ascii(chunks: list[bytes]) -> bool:
-    saw_pad = False
-    for raw in chunks:
-        idx = raw.find(b"\x00")
-        if idx == 0:
-            return False
-        if idx != -1:
-            if any(b != 0 for b in raw[idx:]):
+class _NulPaddedScanner:
+    """O(log n) canonical NUL-padded-ASCII checks at any block offset.
+
+    The naive check rescans the whole remaining block at every 4-byte step,
+    which is quadratic on large fixed-size segments. Precomputing NUL and
+    non-printable positions per sample makes each offset check a bisect.
+    """
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._bisect = bisect.bisect_left
+        self._chunks = chunks
+        self._nul_positions: list[list[int]] = []
+        self._bad_positions: list[list[int]] = []
+        self._last_non_nul: list[int] = []
+        for raw in chunks:
+            self._nul_positions.append(
+                [i for i, b in enumerate(raw) if b == 0]
+            )
+            self._bad_positions.append(
+                [i for i, b in enumerate(raw) if b != 0 and not 0x20 <= b <= 0x7E]
+            )
+            stripped = raw.rstrip(b"\x00")
+            self._last_non_nul.append(len(stripped) - 1)
+
+    def is_canonical_from(self, offset: int) -> bool:
+        saw_pad = False
+        for k, raw in enumerate(self._chunks):
+            nuls = self._nul_positions[k]
+            idx = self._bisect(nuls, offset)
+            first_nul = nuls[idx] if idx < len(nuls) else None
+            if first_nul == offset:
                 return False
-            saw_pad = True
-            prefix = raw[:idx]
-        else:
-            prefix = raw
-        if not all(0x20 <= b <= 0x7E for b in prefix):
-            return False
-    return saw_pad
+            if first_nul is not None:
+                if self._last_non_nul[k] > first_nul:
+                    return False
+                saw_pad = True
+                prefix_end = first_nul
+            else:
+                prefix_end = len(raw)
+            bad = self._bad_positions[k]
+            bad_idx = self._bisect(bad, offset)
+            if bad_idx < len(bad) and bad[bad_idx] < prefix_end:
+                return False
+        return saw_pad
 
 
 def _looks_like_f32(chunks: list[bytes], endian: Literal["le", "be"]) -> bool:
@@ -88,6 +118,9 @@ def _emit_fixed_block(
     counter = counter_start
     off = 0
     s0_base = sample_starts[0]
+    scanner = _NulPaddedScanner(
+        [w[sample_starts[k] : sample_starts[k] + block_size] for k, w in enumerate(work)]
+    )
     while off < block_size:
         abs_s0 = s0_base + off
         if abs_s0 in rem_body_map:
@@ -106,8 +139,7 @@ def _emit_fixed_block(
 
         rem = block_size - off
         if rem >= 4:
-            str_chunks = [w[sample_starts[k] + off : sample_starts[k] + off + rem] for k, w in enumerate(work)]
-            if _is_canonical_nul_padded_ascii(str_chunks):
+            if scanner.is_canonical_from(off):
                 fields.append(
                     FieldSpec(
                         name=f"str_{counter}",
@@ -379,6 +411,14 @@ def synthesize_with_llm(
 ) -> tuple[CodecSpec, OracleResult]:
     if len(samples) < 2:
         raise SynthesisError("synthesize_with_llm requires at least 2 samples")
+    if (
+        isinstance(max_rounds, bool)
+        or not isinstance(max_rounds, int)
+        or not 1 <= max_rounds <= 16
+    ):
+        raise SynthesisError("max_rounds must be an integer between 1 and 16")
+    if hint is not None and (not isinstance(hint, str) or len(hint) > 4096):
+        raise SynthesisError("hint must be a string of at most 4096 characters")
 
     report = probe_samples(samples)
     summary = report.to_prompt_summary(samples)
@@ -400,10 +440,10 @@ def synthesize_with_llm(
             prompt_parts.extend([
                 "",
                 f"Previous attempt (round {round_idx - 1}) failed verification:",
-                last_attempt_json or "<invalid JSON / schema>",
+                (last_attempt_json or "<invalid JSON / schema>")[:8000],
                 "",
                 "Oracle Failures to fix:",
-                *[f"- {err}" for err in last_failures],
+                *[f"- {err[:500]}" for err in last_failures[:20]],
                 "",
                 "Return a corrected complete CodecSpec JSON object.",
             ])

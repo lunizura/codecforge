@@ -5,6 +5,7 @@ from codecforge.schema import (
     UNSIGNED_MAX,
     CodecSpec,
     FieldSpec,
+    min_encoded_size,
     resolve_field_span,
     validate_spec,
 )
@@ -590,8 +591,9 @@ def _emit_struct(
         elif f.kind == "array":
             assert f.count_field is not None
             child = item_struct_names[f.name]
+            min_item = max(1, min_encoded_size(f.item_fields))
             lines.append(
-                f'        codecforge_gen::_cf_require(static_cast<std::uint64_t>(_cf_obj.{f.count_field}) <= static_cast<std::uint64_t>(_cf_buf.size() - _cf_pos), "Truncated array {f.name}");'
+                f'        codecforge_gen::_cf_require(static_cast<std::uint64_t>(_cf_obj.{f.count_field}) <= static_cast<std::uint64_t>(_cf_buf.size() - _cf_pos) / {min_item}u, "Truncated array {f.name}");'
             )
             lines.append(
                 f"        const std::size_t _cf_cnt_{f.name} = static_cast<std::size_t>(_cf_obj.{f.count_field});"

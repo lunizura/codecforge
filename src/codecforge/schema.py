@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import codecs
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -69,7 +68,48 @@ SIGNED_BOUNDS: dict[str, tuple[int, int]] = {
     "i64be": (-9223372036854775808, 9223372036854775807),
 }
 
-IDENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+IDENT_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+# Resource caps: a CodecSpec is untrusted input (hand-written, LLM-generated,
+# or loaded from a shared YAML file), so every dimension that can amplify
+# memory/CPU in validation, runtime, oracle, or code generation is bounded.
+MAX_SPEC_DEPTH = 32  # nested array item_fields levels
+MAX_TOTAL_FIELDS = 16384
+MAX_NAME_LENGTH = 128
+MAX_DESCRIPTION_LENGTH = 4096
+MAX_FIXED_SIZE = 64 * 1024 * 1024  # fixed_bytes / fixed_str size
+MAX_MAGIC_BYTES = 64 * 1024
+MAX_SPEC_TEXT_BYTES = 8 * 1024 * 1024  # YAML text accepted by from_yaml
+_MAX_YAML_NODES = 200_000  # expanded YAML node visits (alias-expansion cap)
+
+# Only plain text encodings whose byte semantics agree across the Python
+# runtime, generated Python, generated C++20, and Kaitai targets. Arbitrary
+# codecs (zip, base64, rot13, punycode, idna, unicode_escape, utf-7, ...)
+# either raise uncaught LookupError or silently break round-tripping.
+_ENCODING_ALIASES: dict[str, str] = {
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "ascii": "ascii",
+    "us-ascii": "ascii",
+    "latin-1": "latin-1",
+    "latin1": "latin-1",
+    "iso-8859-1": "latin-1",
+    "iso8859-1": "latin-1",
+    "iso8859": "latin-1",
+}
+ALLOWED_ENCODINGS: frozenset[str] = frozenset(_ENCODING_ALIASES.values())
+
+
+def normalize_encoding(raw: Any, field_label: str) -> str:
+    if not isinstance(raw, str):
+        raise SchemaValidationError(f"{field_label} encoding must be a string")
+    normalized = _ENCODING_ALIASES.get(raw.strip().lower())
+    if normalized is None:
+        raise SchemaValidationError(
+            f"{field_label} encoding {raw!r} is not supported; "
+            f"use one of {sorted(ALLOWED_ENCODINGS)}"
+        )
+    return normalized
 
 RESERVED_KEYWORDS: frozenset[str] = frozenset({
     # Python keywords
@@ -95,6 +135,10 @@ RESERVED_KEYWORDS: frozenset[str] = frozenset({
 def _normalize_hex(raw: Any, field_label: str) -> str:
     if not isinstance(raw, str) or not raw:
         raise SchemaValidationError(f"{field_label} must be a non-empty hex string")
+    if len(raw) > 2 * MAX_MAGIC_BYTES + 16:
+        raise SchemaValidationError(
+            f"{field_label} exceeds the {MAX_MAGIC_BYTES}-byte magic limit"
+        )
     cleaned = raw.strip()
     if len(cleaned) % 2 != 0:
         raise SchemaValidationError(f"{field_label} must have even hex length: {raw!r}")
@@ -105,6 +149,14 @@ def _normalize_hex(raw: Any, field_label: str) -> str:
     if not parsed:
         raise SchemaValidationError(f"{field_label} must represent at least 1 byte")
     return parsed.hex().upper()
+
+
+_FIELD_KEYS: frozenset[str] = frozenset({
+    "name", "kind", "description", "magic_hex", "scalar_type",
+    "length_of", "count_of", "crc32_of", "size", "encoding",
+    "pad_byte_hex", "length_field", "count_field", "item_fields",
+})
+_SPEC_KEYS: frozenset[str] = frozenset({"name", "endian", "description", "fields"})
 
 
 @dataclass
@@ -124,7 +176,13 @@ class FieldSpec:
     count_field: str | None = None
     item_fields: list[FieldSpec] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, _depth: int = 0) -> dict[str, Any]:
+        if _depth > MAX_SPEC_DEPTH:
+            raise SchemaValidationError(
+                f"Field nesting exceeds the maximum depth of {MAX_SPEC_DEPTH}"
+            )
+        if isinstance(self.description, str) and len(self.description) > MAX_DESCRIPTION_LENGTH:
+            raise SchemaValidationError("Field description is too long")
         out: dict[str, Any] = {
             "name": self.name,
             "kind": self.kind,
@@ -152,19 +210,42 @@ class FieldSpec:
         if self.count_field is not None:
             out["count_field"] = self.count_field
         if self.kind == "array" or self.item_fields:
-            out["item_fields"] = [item.to_dict() for item in self.item_fields]
+            out["item_fields"] = [
+                item.to_dict(_depth + 1) for item in self.item_fields
+            ]
         return out
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FieldSpec:
+    def from_dict(cls, data: dict[str, Any], _depth: int = 0) -> FieldSpec:
+        if _depth > MAX_SPEC_DEPTH:
+            raise SchemaValidationError(
+                f"Field nesting exceeds the maximum depth of {MAX_SPEC_DEPTH}"
+            )
         if not isinstance(data, dict):
             raise SchemaValidationError("Field specification must be a mapping")
+        unknown = set(data) - _FIELD_KEYS
+        if unknown:
+            raise SchemaValidationError(
+                f"Field specification has unknown keys: {sorted(map(str, unknown))}"
+            )
         if "name" not in data or "kind" not in data:
             raise SchemaValidationError("Field specification requires 'name' and 'kind'")
         name = data["name"]
         kind = data["kind"]
         if not isinstance(name, str) or not isinstance(kind, str):
             raise SchemaValidationError("Field 'name' and 'kind' must be strings")
+
+        def _opt_str(key: str) -> str | None:
+            value = data.get(key)
+            if value is not None and not isinstance(value, str):
+                raise SchemaValidationError(
+                    f"field '{name}' {key} must be a string"
+                )
+            return value
+
+        size = data.get("size")
+        if size is not None and (not isinstance(size, int) or isinstance(size, bool)):
+            raise SchemaValidationError(f"field '{name}' size must be an integer")
 
         magic_hex = data.get("magic_hex")
         if magic_hex is not None:
@@ -199,17 +280,53 @@ class FieldSpec:
             kind=kind,  # type: ignore[arg-type]
             description=description,
             magic_hex=magic_hex,
-            scalar_type=data.get("scalar_type"),
-            length_of=data.get("length_of"),
-            count_of=data.get("count_of"),
-            crc32_of=data.get("crc32_of"),
-            size=data.get("size"),
+            scalar_type=_opt_str("scalar_type"),  # type: ignore[arg-type]
+            length_of=_opt_str("length_of"),
+            count_of=_opt_str("count_of"),
+            crc32_of=_opt_str("crc32_of"),
+            size=size,
             encoding=encoding,
             pad_byte_hex=pad_byte_hex,
-            length_field=data.get("length_field"),
-            count_field=data.get("count_field"),
-            item_fields=[cls.from_dict(item) for item in raw_items],
+            length_field=_opt_str("length_field"),
+            count_field=_opt_str("count_field"),
+            item_fields=[cls.from_dict(item, _depth + 1) for item in raw_items],
         )
+
+
+def _check_yaml_node_tree(root: yaml.Node) -> None:
+    """Bound YAML alias expansion and reject duplicate mapping keys.
+
+    Anchors/aliases make the composed node graph shared, so a small file can
+    expand to a huge document during construction. Counting node *visits*
+    (aliases revisit their target subtree) caps the expanded size before any
+    Python objects are built. Iterative to avoid recursion limits.
+    """
+    visits = 0
+    stack: list[tuple[yaml.Node, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        visits += 1
+        if visits > _MAX_YAML_NODES:
+            raise SchemaValidationError(
+                "CodecSpec YAML expands beyond the node limit "
+                "(possible alias-expansion abuse)"
+            )
+        if depth > 2 * MAX_SPEC_DEPTH + 8:
+            raise SchemaValidationError("CodecSpec YAML is nested too deeply")
+        if isinstance(node, yaml.MappingNode):
+            seen_keys: set[str] = set()
+            for key_node, value_node in node.value:
+                if isinstance(key_node, yaml.ScalarNode):
+                    if key_node.value in seen_keys:
+                        raise SchemaValidationError(
+                            f"CodecSpec YAML has duplicate key {key_node.value!r}"
+                        )
+                    seen_keys.add(key_node.value)
+                stack.append((key_node, depth + 1))
+                stack.append((value_node, depth + 1))
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                stack.append((child, depth + 1))
 
 
 @dataclass
@@ -220,6 +337,8 @@ class CodecSpec:
     fields: list[FieldSpec] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        if isinstance(self.description, str) and len(self.description) > MAX_DESCRIPTION_LENGTH:
+            raise SchemaValidationError("CodecSpec description is too long")
         out: dict[str, Any] = {
             "name": self.name,
             "endian": self.endian,
@@ -233,6 +352,11 @@ class CodecSpec:
     def from_dict(cls, data: dict[str, Any]) -> CodecSpec:
         if not isinstance(data, dict):
             raise SchemaValidationError("CodecSpec root must be a mapping")
+        unknown = set(data) - _SPEC_KEYS
+        if unknown:
+            raise SchemaValidationError(
+                f"CodecSpec has unknown keys: {sorted(map(str, unknown))}"
+            )
         if "name" not in data:
             raise SchemaValidationError("CodecSpec requires 'name'")
         name = data["name"]
@@ -261,17 +385,34 @@ class CodecSpec:
 
     @classmethod
     def from_yaml(cls, text: str) -> CodecSpec:
+        if not isinstance(text, str):
+            raise SchemaValidationError("CodecSpec YAML must be text")
+        if len(text.encode("utf-8", errors="ignore")) > MAX_SPEC_TEXT_BYTES:
+            raise SchemaValidationError(
+                f"CodecSpec YAML exceeds the {MAX_SPEC_TEXT_BYTES}-byte limit"
+            )
+        loader = yaml.SafeLoader(text)
         try:
-            data = yaml.safe_load(text)
+            node = loader.get_single_node()
+            if node is None:
+                raise SchemaValidationError("CodecSpec YAML must decode to a mapping")
+            _check_yaml_node_tree(node)
+            data = loader.construct_document(node)
         except yaml.YAMLError as exc:
             raise SchemaValidationError(f"Invalid YAML in CodecSpec: {exc}") from exc
+        except RecursionError as exc:
+            raise SchemaValidationError(
+                "CodecSpec YAML is nested too deeply"
+            ) from exc
+        finally:
+            loader.dispose()
         if not isinstance(data, dict):
             raise SchemaValidationError("CodecSpec YAML must decode to a mapping")
         return cls.from_dict(data)
 
 
 def resolve_field_span(fields: list[FieldSpec], expr: str) -> list[str]:
-    if not isinstance(expr, str) or not expr.strip():
+    if not isinstance(expr, str) or not expr.strip() or len(expr) > 2 * MAX_NAME_LENGTH + 2:
         raise SchemaValidationError("Field span expression must be a non-empty string")
     names = [f.name for f in fields]
     idx_map = {name: i for i, name in enumerate(names)}
@@ -297,9 +438,16 @@ def resolve_field_span(fields: list[FieldSpec], expr: str) -> list[str]:
 
 
 def _check_identifier(name: str, label: str) -> None:
-    if not isinstance(name, str) or not IDENT_RE.match(name):
+    # fullmatch, not match+$: '$' also matches before a trailing newline,
+    # which would smuggle a newline into generated C++/Kaitai identifiers.
+    if (
+        not isinstance(name, str)
+        or len(name) > MAX_NAME_LENGTH
+        or not IDENT_RE.fullmatch(name)
+    ):
         raise SchemaValidationError(
-            f"{label} '{name}' must match ^[a-z][a-z0-9_]*$"
+            f"{label} '{name}' must match ^[a-z][a-z0-9_]*$ "
+            f"and be at most {MAX_NAME_LENGTH} characters"
         )
     if name.lower() in RESERVED_KEYWORDS:
         raise SchemaValidationError(
@@ -307,22 +455,54 @@ def _check_identifier(name: str, label: str) -> None:
         )
 
 
-def _validate_field_list(fields: list[FieldSpec], *, allow_bytes_rest: bool) -> None:
-    if not fields:
+def _validate_field_list(
+    fields: list[FieldSpec],
+    *,
+    allow_bytes_rest: bool,
+    depth: int = 0,
+    budget: list[int] | None = None,
+) -> None:
+    if depth > MAX_SPEC_DEPTH:
+        raise SchemaValidationError(
+            f"Field nesting exceeds the maximum depth of {MAX_SPEC_DEPTH}"
+        )
+    if not isinstance(fields, list) or not fields:
         raise SchemaValidationError("Field list must contain at least one field")
+    if budget is None:
+        budget = [MAX_TOTAL_FIELDS]
+    budget[0] -= len(fields)
+    if budget[0] < 0:
+        raise SchemaValidationError(
+            f"CodecSpec exceeds the maximum of {MAX_TOTAL_FIELDS} total fields"
+        )
 
     seen_names: set[str] = set()
     by_name: dict[str, tuple[int, FieldSpec]] = {}
 
     for idx, f in enumerate(fields):
+        if not isinstance(f, FieldSpec):
+            raise SchemaValidationError("Every field must be a FieldSpec")
         _check_identifier(f.name, "Field name")
         if f.name in seen_names:
             raise SchemaValidationError(f"Duplicate field name '{f.name}' in same scope")
         seen_names.add(f.name)
         by_name[f.name] = (idx, f)
 
-        if f.kind not in VALID_FIELD_KINDS:
+        if not isinstance(f.kind, str) or f.kind not in VALID_FIELD_KINDS:
             raise SchemaValidationError(f"Unknown field kind '{f.kind}' on field '{f.name}'")
+        if not isinstance(f.description, str) or len(f.description) > MAX_DESCRIPTION_LENGTH:
+            raise SchemaValidationError(
+                f"Field '{f.name}' description must be a string of at most "
+                f"{MAX_DESCRIPTION_LENGTH} characters"
+            )
+        for rel_name in ("length_of", "count_of", "crc32_of", "length_field", "count_field"):
+            rel_value = getattr(f, rel_name)
+            if rel_value is not None and not isinstance(rel_value, str):
+                raise SchemaValidationError(
+                    f"Field '{f.name}' {rel_name} must be a string"
+                )
+        if f.kind in ("fixed_str", "cstr", "var_str"):
+            f.encoding = normalize_encoding(f.encoding, f"field '{f.name}'")
 
     for idx, f in enumerate(fields):
         if f.kind == "bytes_rest":
@@ -335,7 +515,7 @@ def _validate_field_list(fields: list[FieldSpec], *, allow_bytes_rest: bool) -> 
             f.magic_hex = _normalize_hex(f.magic_hex, f"magic field '{f.name}'")
 
         elif f.kind == "scalar":
-            if f.scalar_type not in SCALAR_STRUCT_FMT:
+            if not isinstance(f.scalar_type, str) or f.scalar_type not in SCALAR_STRUCT_FMT:
                 raise SchemaValidationError(
                     f"Field '{f.name}' has invalid scalar_type '{f.scalar_type}'"
                 )
@@ -390,9 +570,15 @@ def _validate_field_list(fields: list[FieldSpec], *, allow_bytes_rest: bool) -> 
                     )
 
         elif f.kind in ("fixed_bytes", "fixed_str"):
-            if not isinstance(f.size, int) or isinstance(f.size, bool) or f.size < 1:
+            if (
+                not isinstance(f.size, int)
+                or isinstance(f.size, bool)
+                or f.size < 1
+                or f.size > MAX_FIXED_SIZE
+            ):
                 raise SchemaValidationError(
-                    f"Field '{f.name}' ({f.kind}) requires integer size >= 1"
+                    f"Field '{f.name}' ({f.kind}) requires integer size "
+                    f"between 1 and {MAX_FIXED_SIZE}"
                 )
             if f.kind == "fixed_str":
                 pad_hex = _normalize_hex(f.pad_byte_hex, f"fixed_str '{f.name}' pad_byte_hex")
@@ -401,18 +587,8 @@ def _validate_field_list(fields: list[FieldSpec], *, allow_bytes_rest: bool) -> 
                         f"fixed_str '{f.name}' pad_byte_hex must be exactly 1 byte"
                     )
                 f.pad_byte_hex = pad_hex
-                if f.encoding.lower() not in ("utf-8", "ascii"):
-                    raise SchemaValidationError(
-                        f"fixed_str '{f.name}' encoding must be 'utf-8' or 'ascii'"
-                    )
 
         elif f.kind in ("cstr", "var_str"):
-            try:
-                codecs.lookup(f.encoding)
-            except LookupError as exc:
-                raise SchemaValidationError(
-                    f"Field '{f.name}' has unknown encoding '{f.encoding}'"
-                ) from exc
             if f.kind == "var_str":
                 if not f.length_field or f.length_field not in by_name:
                     raise SchemaValidationError(
@@ -457,15 +633,49 @@ def _validate_field_list(fields: list[FieldSpec], *, allow_bytes_rest: bool) -> 
                 raise SchemaValidationError(
                     f"array '{f.name}' count_field '{f.count_field}' must be an unsigned integer scalar"
                 )
-            if not f.item_fields:
+            if not isinstance(f.item_fields, list) or not f.item_fields:
                 raise SchemaValidationError(f"array '{f.name}' must have at least one item_field")
-            _validate_field_list(f.item_fields, allow_bytes_rest=False)
+            _validate_field_list(
+                f.item_fields,
+                allow_bytes_rest=False,
+                depth=depth + 1,
+                budget=budget,
+            )
 
 
 def validate_spec(spec: CodecSpec) -> None:
+    if not isinstance(spec, CodecSpec):
+        raise SchemaValidationError("validate_spec requires a CodecSpec")
     _check_identifier(spec.name, "CodecSpec name")
     if spec.endian not in ("le", "be"):
         raise SchemaValidationError(f"CodecSpec endian must be 'le' or 'be', got {spec.endian!r}")
-    if not spec.fields:
+    if not isinstance(spec.description, str) or len(spec.description) > MAX_DESCRIPTION_LENGTH:
+        raise SchemaValidationError(
+            f"CodecSpec description must be a string of at most "
+            f"{MAX_DESCRIPTION_LENGTH} characters"
+        )
+    if not isinstance(spec.fields, list) or not spec.fields:
         raise SchemaValidationError("CodecSpec must contain at least one field")
     _validate_field_list(spec.fields, allow_bytes_rest=True)
+
+
+def min_encoded_size(fields: list[FieldSpec], _depth: int = 0) -> int:
+    """Smallest possible encoded byte length of a field list.
+
+    Used to reject impossible array counts before allocating/looping:
+    ``count * min_item_size`` must fit in the remaining input.
+    """
+    if _depth > MAX_SPEC_DEPTH:
+        return 1
+    total = 0
+    for f in fields:
+        if f.kind == "magic":
+            total += len(bytes.fromhex(f.magic_hex or "")) or 1
+        elif f.kind == "scalar" and f.scalar_type in SCALAR_STRUCT_FMT:
+            total += SCALAR_STRUCT_FMT[f.scalar_type][1]
+        elif f.kind in ("fixed_bytes", "fixed_str"):
+            total += f.size or 1
+        elif f.kind == "cstr":
+            total += 1
+        # var_str/var_bytes/bytes_rest/array can encode to zero bytes.
+    return total

@@ -9,6 +9,35 @@ from typing import Any, Protocol
 
 from codecforge.errors import CodecForgeError
 
+MAX_LLM_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_ERROR_DETAIL_BYTES = 64 * 1024
+
+
+def _read_bounded(stream: Any, limit: int, label: str) -> bytes:
+    try:
+        data = stream.read(limit + 1)
+    except TypeError:
+        data = stream.read()
+    if len(data) > limit:
+        raise CodecForgeError(f"{label} exceeds the {limit}-byte limit")
+    return data
+
+
+def _check_endpoint(url: str, label: str) -> str:
+    if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+        raise CodecForgeError(f"{label} must be an http:// or https:// URL")
+    return url
+
+
+def _check_timeout(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= 600
+    ):
+        raise CodecForgeError("LLM timeout must be between 0 and 600 seconds")
+    return float(timeout)
+
 
 class LLMProvider(Protocol):
     def generate_json(self, system_prompt: str, user_prompt: str) -> str: ...
@@ -20,6 +49,10 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL | re.IGNORECA
 def extract_json_object(raw: str) -> dict[str, Any]:
     if not isinstance(raw, str) or not raw.strip():
         raise CodecForgeError("LLM returned empty response")
+    if len(raw) > MAX_LLM_RESPONSE_BYTES:
+        raise CodecForgeError(
+            f"LLM response exceeds the {MAX_LLM_RESPONSE_BYTES}-byte limit"
+        )
     text = raw.strip()
     fence_match = _FENCE_RE.search(text)
     if fence_match:
@@ -27,14 +60,14 @@ def extract_json_object(raw: str) -> dict[str, Any]:
 
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1 or end <= start:
             raise CodecForgeError(f"Response is not valid JSON: {raw[:200]!r}")
         try:
             parsed = json.loads(text[start : end + 1])
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise CodecForgeError(f"Failed to parse JSON object: {exc}") from exc
 
     if not isinstance(parsed, dict):
@@ -55,8 +88,8 @@ class GeminiInteractionsProvider:
             raise CodecForgeError("GEMINI_API_KEY is not set")
         self.model = model
         self.api_key = resolved_key
-        self.endpoint = endpoint
-        self.timeout = timeout
+        self.endpoint = _check_endpoint(endpoint, "Gemini endpoint")
+        self.timeout = _check_timeout(timeout)
 
     def generate_json(self, system_prompt: str, user_prompt: str) -> str:
         payload = {
@@ -73,9 +106,13 @@ class GeminiInteractionsProvider:
         req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw_resp = resp.read().decode("utf-8")
+                raw_resp = _read_bounded(
+                    resp, MAX_LLM_RESPONSE_BYTES, "Gemini response"
+                ).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            detail = exc.read(_MAX_ERROR_DETAIL_BYTES).decode(
+                "utf-8", errors="replace"
+            )
             raise CodecForgeError(
                 f"Gemini Interactions HTTP {exc.code}: {detail[:300]}"
             ) from exc
@@ -84,8 +121,10 @@ class GeminiInteractionsProvider:
 
         try:
             data = json.loads(raw_resp)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise CodecForgeError(f"Invalid JSON from Gemini Interactions API: {exc}") from exc
+        if not isinstance(data, dict):
+            raise CodecForgeError("Gemini Interactions response is not a JSON object")
 
         for step in data.get("steps", []):
             if isinstance(step, dict) and step.get("type") == "model_output":
@@ -109,7 +148,7 @@ class OpenAICompatibleProvider:
         timeout: float = 60.0,
     ) -> None:
         self.provider_name = provider_name
-        self.timeout = timeout
+        self.timeout = _check_timeout(timeout)
         if provider_name == "ollama":
             self.base_url = (
                 base_url or os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
@@ -127,6 +166,7 @@ class OpenAICompatibleProvider:
                 raise CodecForgeError("OPENAI_API_KEY is not set")
             self.api_key = resolved_key
             self.model = model or "gpt-4o-mini"
+        _check_endpoint(self.base_url, f"{provider_name} base URL")
 
     def generate_json(self, system_prompt: str, user_prompt: str) -> str:
         endpoint = f"{self.base_url}/chat/completions"
@@ -147,9 +187,13 @@ class OpenAICompatibleProvider:
         req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw_resp = resp.read().decode("utf-8")
+                raw_resp = _read_bounded(
+                    resp, MAX_LLM_RESPONSE_BYTES, f"{self.provider_name} response"
+                ).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            detail = exc.read(_MAX_ERROR_DETAIL_BYTES).decode(
+                "utf-8", errors="replace"
+            )
             raise CodecForgeError(
                 f"{self.provider_name} HTTP {exc.code}: {detail[:300]}"
             ) from exc
@@ -159,7 +203,7 @@ class OpenAICompatibleProvider:
         try:
             data = json.loads(raw_resp)
             return str(data["choices"][0]["message"]["content"])
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        except (json.JSONDecodeError, RecursionError, KeyError, IndexError, TypeError) as exc:
             raise CodecForgeError(
                 f"Malformed response from {self.provider_name} chat/completions: {exc}"
             ) from exc
