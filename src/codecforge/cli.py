@@ -12,27 +12,52 @@ from codecforge.codegen_ksy import generate_kaitai_ksy
 from codecforge.codegen_py import generate_python_module
 from codecforge.errors import CodecForgeError
 from codecforge.oracle import verify_codec
-from codecforge.probe import probe_samples
+from codecforge.probe import MAX_PROBE_SAMPLES, probe_samples
 from codecforge.report_html import generate_html_report
-from codecforge.schema import CodecSpec
+from codecforge.runtime import decode_bytes, encode_obj, obj_from_jsonable, obj_to_jsonable
+from codecforge.schema import MAX_SPEC_TEXT_BYTES, CodecSpec
 from codecforge.synthesizer import synthesize_codec
+
+MAX_SAMPLE_FILE_BYTES = 64 * 1024 * 1024
+MAX_JSON_FILE_BYTES = 64 * 1024 * 1024
+
+
+def _sanitize_terminal(text: str) -> str:
+    """Strip ESC/control sequences from untrusted text before printing."""
+    return "".join(
+        ch if ch in "\n\t" or ch.isprintable() else "�" for ch in text
+    )
+
+
+def _read_bounded_file(path_str: str, limit: int, label: str) -> bytes:
+    p = Path(path_str)
+    if not p.is_file():
+        raise CodecForgeError(f"{label} file not found: {p}")
+    if p.stat().st_size > limit:
+        raise CodecForgeError(f"{label} file {p} exceeds the {limit}-byte limit")
+    with p.open("rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise CodecForgeError(f"{label} file {p} exceeds the {limit}-byte limit")
+    return data
 
 
 def _load_samples(paths: Sequence[str]) -> list[bytes]:
-    out: list[bytes] = []
-    for p_str in paths:
-        p = Path(p_str)
-        if not p.is_file():
-            raise CodecForgeError(f"Sample file not found: {p}")
-        out.append(p.read_bytes())
-    return out
+    if len(paths) > MAX_PROBE_SAMPLES:
+        raise CodecForgeError(f"At most {MAX_PROBE_SAMPLES} sample files at once")
+    return [
+        _read_bounded_file(p_str, MAX_SAMPLE_FILE_BYTES, "Sample")
+        for p_str in paths
+    ]
 
 
 def _load_spec(path_str: str) -> CodecSpec:
-    p = Path(path_str)
-    if not p.is_file():
-        raise CodecForgeError(f"Spec file not found: {p}")
-    return CodecSpec.from_yaml(p.read_text(encoding="utf-8"))
+    raw = _read_bounded_file(path_str, MAX_SPEC_TEXT_BYTES, "Spec")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CodecForgeError(f"Spec file is not valid UTF-8: {exc}") from exc
+    return CodecSpec.from_yaml(text)
 
 
 def _write_or_print(text: str, out_path: str | None) -> None:
@@ -89,7 +114,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"opaque_ratio={oracle.opaque_byte_ratio:.2f}\n"
         )
         for failure in oracle.failures:
-            sys.stderr.write(f"  - {failure}\n")
+            sys.stderr.write(f"  - {_sanitize_terminal(failure)}\n")
     return 0 if oracle.passed else 1
 
 
@@ -109,6 +134,32 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     samples = _load_samples(args.samples)
     html_text = generate_html_report(spec, samples)
     _write_or_print(html_text, args.out)
+    return 0
+
+
+def _cmd_decode(args: argparse.Namespace) -> int:
+    spec = _load_spec(args.spec)
+    sample = _read_bounded_file(args.sample, MAX_SAMPLE_FILE_BYTES, "Sample")
+    obj, _spans = decode_bytes(spec, sample)
+    text = json.dumps(obj_to_jsonable(spec, obj), indent=2) + "\n"
+    _write_or_print(text, args.out)
+    return 0
+
+
+def _cmd_encode(args: argparse.Namespace) -> int:
+    spec = _load_spec(args.spec)
+    raw = _read_bounded_file(args.json_file, MAX_JSON_FILE_BYTES, "JSON")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise CodecForgeError(f"Invalid JSON object file: {exc}") from exc
+    encoded = encode_obj(spec, obj_from_jsonable(spec, data))
+    if args.out:
+        p = Path(args.out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(encoded)
+    else:
+        sys.stdout.buffer.write(encoded)
     return 0
 
 
@@ -175,6 +226,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("-o", "--out", help="Output HTML file path")
     p_inspect.set_defaults(func=_cmd_inspect)
 
+    p_decode = sub.add_parser(
+        "decode", help="Decode a binary sample to JSON using a CodecSpec"
+    )
+    p_decode.add_argument("spec", help="Path to CodecSpec YAML")
+    p_decode.add_argument("sample", help="Path to binary sample file")
+    p_decode.add_argument("-o", "--out", help="Output JSON file path")
+    p_decode.set_defaults(func=_cmd_decode)
+
+    p_encode = sub.add_parser(
+        "encode", help="Encode a JSON object back to binary using a CodecSpec"
+    )
+    p_encode.add_argument("spec", help="Path to CodecSpec YAML")
+    p_encode.add_argument("json_file", help="Path to JSON object file")
+    p_encode.add_argument("-o", "--out", help="Output binary file path")
+    p_encode.set_defaults(func=_cmd_encode)
+
     return parser
 
 
@@ -184,7 +251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except (CodecForgeError, OSError) as exc:
-        sys.stderr.write(f"error: {exc}\n")
+        sys.stderr.write(f"error: {_sanitize_terminal(str(exc))}\n")
         return 1
 
 
