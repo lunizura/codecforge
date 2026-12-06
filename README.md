@@ -88,6 +88,11 @@ codecforge compile simple_save.yaml --lang ksy -o simple_save.ksy
 
 # 5. Generate a standalone dark-mode HTML hex-map inspection report
 codecforge inspect simple_save.yaml examples/samples/save_slot1.sav examples/samples/save_slot2.sav -o report.html
+
+# 6. Decode a sample to JSON, edit it, and encode it back
+#    (bytes fields are hex strings; length/count/CRC fields are recomputed)
+codecforge decode simple_save.yaml examples/samples/save_slot1.sav -o save.json
+codecforge encode simple_save.yaml save.json -o edited.sav
 ```
 
 ---
@@ -140,6 +145,26 @@ auto repacked = codecforge_gen::SimpleSave::encode(obj); // UB-free endian & CRC
 ```
 
 ---
+
+## Limits & hardening
+
+Specs and samples are treated as untrusted input (hand-written, shared, or
+LLM-generated) and bounded everywhere they can amplify memory or CPU:
+
+- Specs: max nesting depth 32, 16,384 total fields, 64 MiB fixed fields,
+  64 KiB magic, 8 MiB YAML (with alias-expansion and duplicate-key checks),
+  strict typed parsing with unknown keys rejected.
+- String encodings are restricted to `utf-8`, `ascii`, and `latin-1` so the
+  Python runtime, generated Python, generated C++20, and Kaitai targets all
+  agree byte-for-byte (arbitrary codecs such as `zip`/`punycode` are rejected).
+- Runtime: 512 MiB input/output caps, array counts checked against the
+  remaining bytes before decoding, 4M decoded-item cap.
+- Probe/synthesize: at most 64 samples of 16 MiB; large-sample alignment
+  uses block matching with byte-exact refinement (repetitive 100 KiB samples
+  align in ~0.02 s instead of hanging in quadratic sequence matching).
+- HTML reports render at most 16 samples x 16 KiB of hex dump, escape all
+  untrusted strings, and carry a restrictive Content-Security-Policy.
+- LLM providers cap response size at 4 MiB and require http(s) endpoints.
 
 ## Running tests
 

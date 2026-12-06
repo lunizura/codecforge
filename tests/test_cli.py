@@ -116,7 +116,7 @@ def test_cli_entrypoint_subprocess_and_demo_script(tmp_path: Path) -> None:
         timeout=10,
     )
     assert proc.returncode == 0
-    assert "0.1.0" in proc.stdout
+    assert "0.2.0" in proc.stdout
 
     demo_script = Path(__file__).resolve().parent.parent / "examples" / "generate_demo_samples.py"
     proc_demo = subprocess.run(

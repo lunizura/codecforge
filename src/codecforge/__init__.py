@@ -31,8 +31,17 @@ from codecforge.probe import (
     sliding_entropy,
 )
 from codecforge.report_html import generate_html_report
-from codecforge.runtime import decode_bytes, encode_obj
+from codecforge.runtime import (
+    decode_bytes,
+    encode_obj,
+    obj_from_jsonable,
+    obj_to_jsonable,
+)
 from codecforge.schema import (
+    ALLOWED_ENCODINGS,
+    MAX_FIXED_SIZE,
+    MAX_SPEC_DEPTH,
+    MAX_TOTAL_FIELDS,
     CodecSpec,
     FieldSpec,
     resolve_field_span,
@@ -44,7 +53,7 @@ from codecforge.synthesizer import (
     synthesize_with_llm,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -59,6 +68,12 @@ __all__ = [
     "validate_spec",
     "decode_bytes",
     "encode_obj",
+    "obj_to_jsonable",
+    "obj_from_jsonable",
+    "ALLOWED_ENCODINGS",
+    "MAX_FIXED_SIZE",
+    "MAX_SPEC_DEPTH",
+    "MAX_TOTAL_FIELDS",
     "AlignedSegment",
     "ChecksumCandidate",
     "LengthRelationCandidate",

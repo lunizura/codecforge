@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codecforge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Autonomous, round-trip-verified binary format reverse-engineering synthesizer, code generator, and visual byte-map inspector"
 readme = "README.md"
 requires-python = ">=3.10"
