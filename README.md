@@ -1,6 +1,7 @@
 # codecforge
 
 [![CI](https://github.com/lunizura/codecforge/actions/workflows/ci.yml/badge.svg)](https://github.com/lunizura/codecforge/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-HTML5%20Inspector-38bdf8)](https://lunizura.github.io/codecforge/)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![License: MIT](https://img.shields.io/badge/license-MIT-10b981)
 ![C++20](https://img.shields.io/badge/codegen-C%2B%2B20%20%7C%20Python%20%7C%20Kaitai-38bdf8)
@@ -9,6 +10,14 @@
 **codecforge** is an autonomous, round-trip-verified binary format reverse-engineering synthesizer, code generator, and visual byte-map inspector.
 
 Given 2 or more binary sample files of an unknown format, `codecforge` aligns invariant vs. variable/shifted byte regions, detects magic headers, length prefixes, and CRC32 trailers, synthesizes a declarative bidirectional format specification (`CodecSpec`), verifies it against a **3-Gate Anti-Cheat Oracle**, and compiles standalone Python modules, single-header `#pragma once` C++20 codecs, Kaitai Struct (`.ksy`) schemas, and standalone dark-mode HTML hex-map reports.
+
+**[Launch Live Interactive HTML5 Demo ->](https://lunizura.github.io/codecforge/)**
+
+<p align="center">
+  <a href="https://lunizura.github.io/codecforge/">
+    <img src="docs/preview.png" alt="codecforge Interactive HTML5 Inspector" width="100%">
+  </a>
+</p>
 
 ---
 
@@ -50,9 +59,11 @@ Synthesizing a schema that merely "parses" samples is easy to game (e.g., dumpin
 
 ## Quickstart
 
-Install from source:
+Install directly or from source:
 
 ```bash
+pip install git+https://github.com/lunizura/codecforge.git
+# Or from a local clone with dev tools:
 pip install -e ".[dev]"
 ```
 
@@ -127,3 +138,17 @@ auto obj = codecforge_gen::SimpleSave::decode(raw);
 obj.text_4 = "UpdatedHeroName";
 auto repacked = codecforge_gen::SimpleSave::encode(obj); // UB-free endian & CRC32
 ```
+
+---
+
+## Part of the Binary, Reverse Engineering & 3D Toolkit
+
+| Tool | Focus | Live Demo |
+| :--- | :--- | :---: |
+| [`glbdiff`](https://github.com/lunizura/glbdiff) | Semantic diff, CI budget gate & 3D HTML5 inspector for glTF/GLB assets | [Live Demo](https://lunizura.github.io/glbdiff/) |
+| [`patchradar`](https://github.com/lunizura/patchradar) | PE32+/ELF64 semantic binary patch differ, 1-day CVE triage & SARIF gate | [Live Demo](https://lunizura.github.io/patchradar/) |
+| [`wirespec`](https://github.com/lunizura/wirespec) | PCAP/PCAPNG protocol RE -> Wireshark Lua, Kaitai `.ksy` & C++20 dissectors | [Live Demo](https://lunizura.github.io/wirespec/) |
+| **`codecforge`** | Infer unknown binary formats -> round-trip-verified Python/C++20/Kaitai codecs | [Live Demo](https://lunizura.github.io/codecforge/) |
+| [`dllshim`](https://github.com/lunizura/dllshim) | NONAME/DATA-safe x64 Windows proxy DLLs & Win64 C++20 live JSONL API tracers | [Live Demo](https://lunizura.github.io/dllshim/) |
+| [`structforge`](https://github.com/lunizura/structforge) | PE64/ELF64 RTTI & VTable harvester, heap-dump struct recovery & C++20 SDKs | [Live Demo](https://lunizura.github.io/structforge/) |
+| [`sigforge`](https://github.com/lunizura/sigforge) | Compiler-resilient x86-64 AOB signature synthesis & AVX2 C++20 scanners | [Live Demo](https://lunizura.github.io/sigforge/) |
