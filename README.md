@@ -141,6 +141,19 @@ auto repacked = codecforge_gen::SimpleSave::encode(obj); // UB-free endian & CRC
 
 ---
 
+## Running tests
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+---
+
 ## Part of the Binary, Reverse Engineering & 3D Toolkit
 
 | Tool | Focus | Live Demo |

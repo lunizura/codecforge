@@ -9,3 +9,7 @@ build/
 *.exe
 *.out
 examples/samples/*.sav
+
+# Environment
+.env
+*.env
